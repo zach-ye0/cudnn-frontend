@@ -50,6 +50,31 @@ from ..tile_config import ConvTileConfig, _get_config
 __all__ = ["compile"]
 
 
+def _narrow_to_output(values, c_dtype, count):
+    """Convert `count` FP32 epilogue values to the output dtype.
+
+    INT8 rounds to nearest even and saturates (cvt.rni.sat.s8.f32), as CUTLASS
+    INT8 epilogues do; a plain conversion would truncate toward zero and wrap.
+    Four INT8 results are packed per 32-bit word.
+    """
+    if cutlass.const_expr(c_dtype is not cutlass.Int8):
+        return values.to(c_dtype)
+    words = []
+    for word in cutlass.range_constexpr(count // 4):
+        words.append(
+            prims.inline_ptx(
+                "{.reg .s32 q0, q1, q2, q3, lo, hi;"
+                " cvt.rni.sat.s8.f32 q0, {$r0}; cvt.rni.sat.s8.f32 q1, {$r1};"
+                " cvt.rni.sat.s8.f32 q2, {$r2}; cvt.rni.sat.s8.f32 q3, {$r3};"
+                " prmt.b32 lo, q0, q1, 0x0040; prmt.b32 hi, q2, q3, 0x0040;"
+                " prmt.b32 {$w0}, lo, hi, 0x5410;}",
+                read_only_args=[values[4 * word + lane] for lane in range(4)],
+                write_only_types=[cutlass.Int32],
+            )
+        )
+    return cutlass.Vector.from_elements(tuple(words), cutlass.Int32).bitcast(cutlass.Int8)
+
+
 @cute.kernel
 def _scan_padded_filter_planes(weight: cute.Tensor, flags: cute.Tensor):
     """Record 0*NaN/Inf contributions from the two fully padded C96 planes."""
@@ -671,15 +696,15 @@ def _kernel(
             # beta == 0 must not read the source: cuDNN allows it to hold anything.
             c_src_active = beta != cutlass.Float32(0.0)
             vsize = 128 // c_dtype.width
-            # Each thread blends the 32 channels of its own output row (the 32x32b
-            # LDTM row, also its row in the C SMEM band); the host refuses beta on
-            # the other datapaths.
-            c_row_in_band = tidx - warp_n_idx * mma_tiler_per_cta_m
-            c_band_k = warp_n_idx * (mma_tiler[1] // warp_n_count)
+            # Read the channels this lane stores, including the half-row
+            # offset for 16x32bx2 and the warp's N band for a two-CTA tile.
+            c_row_in_band = smem_thread_offset // subtile_n - warp_n_idx * mma_tiler_per_cta_m
+            c_band_k = warp_n_idx * (mma_tiler[1] // warp_n_count) + smem_thread_offset % subtile_n
+            c_zero = 0 if cutlass.const_expr(c_dtype is cutlass.Int8) else 0.0
             # c_vals holds the subtile being blended; c_next is read one subtile
             # ahead so the global-load latency overlaps the previous store.
-            c_vals = cute.make_rmem_tensor(cute.make_layout(32), c_dtype)
-            c_next = cute.make_rmem_tensor(cute.make_layout(32), c_dtype)
+            c_vals = cute.make_rmem_tensor(cute.make_layout(t2r_inst_repx), c_dtype)
+            c_next = cute.make_rmem_tensor(cute.make_layout(t2r_inst_repx), c_dtype)
 
         # Persistent loop: outer over work-tiles (one per acc stage), inner over
         # epilogue subtiles within each tile.
@@ -741,10 +766,10 @@ def _kernel(
                     if c_src_active:
                         if c_row_valid:
                             c_k_first = k_off_base + c_band_k
-                            c_next.fill(0.0)
+                            c_next.fill(c_zero)
                             # K is a multiple of vsize (16-byte rows), so a vector is
                             # either wholly in range or wholly past K.
-                            for j in cutlass.range_constexpr(32 // vsize):
+                            for j in cutlass.range_constexpr(t2r_inst_repx // vsize):
                                 if c_k_first + j * vsize < c_src.shape[4]:
                                     cute.autovec_copy(
                                         cute.make_tensor((c_src.iterator + (c_row_offset + (c_k_first + j * vsize))).align(16), cute.make_layout(vsize)),
@@ -770,8 +795,8 @@ def _kernel(
                                 c_vals.store(c_next.load())
                                 if subtile_idx + 1 < subtile_cnt:
                                     c_k_next = k_off_base + c_band_k + (subtile_idx + 1) * subtile_n
-                                    c_next.fill(0.0)
-                                    for j in cutlass.range_constexpr(32 // vsize):
+                                    c_next.fill(c_zero)
+                                    for j in cutlass.range_constexpr(t2r_inst_repx // vsize):
                                         if c_k_next + j * vsize < c_src.shape[4]:
                                             cute.autovec_copy(
                                                 cute.make_tensor((c_src.iterator + (c_row_offset + (c_k_next + j * vsize))).align(16), cute.make_layout(vsize)),
@@ -809,7 +834,7 @@ def _kernel(
                             tmem_raw_addr,
                             warp_m_idx,
                             base_col_id + subtile_idx * subtile_n,
-                            cutlass.Float32,
+                            cutlass.Int32 if cutlass.const_expr(acc_dtype is cutlass.Int32) else cutlass.Float32,
                         )
                         # offset= is mandatory for 16x32bx2 and None for 32x32b.
                         t2r_rmem = prims.tcgen05_ld(
@@ -839,6 +864,8 @@ def _kernel(
                         )
                     if cutlass.const_expr(acc_dtype is cutlass.Float16):
                         t2r_rmem = t2r_rmem.bitcast(cutlass.Float16).to(cutlass.Float32)
+                    elif cutlass.const_expr(acc_dtype is cutlass.Int32):
+                        t2r_rmem = t2r_rmem.to(cutlass.Float32)
                     # Apply the user-supplied epilogue_op (constexpr fn) on the FP32
                     # accumulator before casting to the output dtype (defaults to
                     # identity).
@@ -859,13 +886,13 @@ def _kernel(
                         t2r_rmem = t2r_rmem * _full_like(t2r_rmem, alpha)
                     if cutlass.const_expr(beta is not None):
                         # epilogue_op(alpha * acc + beta * source), in FP32.
-                        blended = cutlass.Array(cutlass.Float32, 32)
-                        blended[0:32] = t2r_rmem
+                        blended = cutlass.Array(cutlass.Float32, t2r_inst_repx)
+                        blended[0:t2r_inst_repx] = t2r_rmem
                         if c_src_active:
                             if c_row_valid:
-                                for element in cutlass.range_constexpr(32):
+                                for element in cutlass.range_constexpr(t2r_inst_repx):
                                     blended[element] = blended[element] + beta * c_vals[element].to(cutlass.Float32)
-                        t2r_rmem = blended[0:32]
+                        t2r_rmem = blended[0:t2r_inst_repx]
                     t2r_rmem = epilogue_op(t2r_rmem)
 
                     # RMEM -> SMEM. Every datapath writes its contiguous per-lane
@@ -873,7 +900,7 @@ def _kernel(
                     # using the same swizzle helper as the host C descriptor.
                     smem_tile_base = sC.subview(epi_stage_idx * (_c_tile_rows * _epi_subtile_n))
                     smem_tile_base.subview(cutlass.Int32(smem_thread_offset)).data_ptr().store_swizzled(
-                        t2r_rmem.to(c_dtype),
+                        _narrow_to_output(t2r_rmem, c_dtype, t2r_inst_repx),
                         alignment=t2r_inst_repx * (c_dtype.width // 8),
                         swizzle=_c_smem_swizzle(c_dtype, subtile_n),
                     )
@@ -1155,23 +1182,22 @@ class _PersistentConvSetup:
 
         :raises testing.CantImplementError: If the dtypes are invalid
         """
-        # int8/uint8 (and the Int32 accumulator they require) is intentionally
-        # unsupported here: the TMA descriptor builder cannot encode an int8
-        # instruction descriptor yet, and no primitives GEMM kernel runs int8
-        # either. Re-add the int8/uint8 AB types, the Int32 accumulator, and
-        # their accumulator/C compatibility entries once the primitives infra
-        # and GEMM kernels gain int8 support.
+        # INT8 operands accumulate in INT32 and write an INT8 output. The epilogue
+        # converts the accumulator to FP32 for alpha, beta and the activation,
+        # then rounds to nearest even and saturates. Unsigned 8-bit operands are
+        # not wired up.
         valid_ab_dtypes = {
             cutlass.Float16,
             cutlass.BFloat16,
             cutlass.Float32,
             cutlass.Float8E4M3FN,
             cutlass.Float8E5M2,
+            cutlass.Int8,
         }
         if a_dtype not in valid_ab_dtypes or b_dtype not in valid_ab_dtypes:
             raise testing.CantImplementError(f"Unsupported AB dtype: {a_dtype} and {b_dtype}")
 
-        if self.acc_dtype not in {cutlass.Float32, cutlass.Float16}:
+        if self.acc_dtype not in {cutlass.Float32, cutlass.Float16, cutlass.Int32}:
             raise testing.CantImplementError(f"Unsupported accumulator dtype: {self.acc_dtype}")
 
         # Define compatibility mapping between accumulator type and AB type
@@ -1188,6 +1214,7 @@ class _PersistentConvSetup:
                 cutlass.Float8E4M3FN,
                 cutlass.Float8E5M2,
             },
+            cutlass.Int32: {cutlass.Int8},
         }
         # Check compatibility between accumulator type and AB type
         if a_dtype not in acc_ab_compatibility[self.acc_dtype] or b_dtype not in acc_ab_compatibility[self.acc_dtype]:
@@ -1206,6 +1233,7 @@ class _PersistentConvSetup:
                 cutlass.BFloat16,
                 cutlass.Float16,
             },
+            cutlass.Int32: {cutlass.Int8},
         }
         # Check compatibility between accumulator type and C type
         if c_dtype not in acc_c_compatibility[self.acc_dtype]:
@@ -1438,8 +1466,12 @@ class _FpropKernel:
         ``c = epilogue_op(alpha * acc + beta * source)``. The source is
         ``c_input`` (same shape, dtype and layout as ``c``) or, when that is
         ``None``, the previous contents of ``c``. ``beta == 0`` does not read the
-        source. Leaving ``beta`` ``None`` compiles no source read. Only tiles whose
-        epilogue stores through the 32-column swizzled datapath take ``beta``.
+        source. Leaving ``beta`` ``None`` compiles no source read. Every tile takes
+        ``beta``.
+
+        INT8 operands accumulate in INT32, which the epilogue converts to FP32
+        before ``alpha``; the INT8 output is rounded to nearest even and
+        saturated.
         """
         p = self._setup
         # Derive the integer mma/stage/byte config.
@@ -1447,10 +1479,6 @@ class _FpropKernel:
         p._setup_attributes()
         c_src = None
         if cutlass.const_expr(beta is not None):
-            epi_m = p.mma_tiler[0] // 2 if p.use_2cta_instrs else p.mma_tiler[0]
-            epi = _select_epi_datapath(epi_m, p.use_2cta_instrs)
-            if cutlass.const_expr(epi.use_half_row_split):
-                raise ValueError("beta needs the swizzled epilogue without a half-row split")
             c_src = c if cutlass.const_expr(c_input is None) else c_input
             if cutlass.const_expr(c_src.element_type is not p.c_dtype):
                 raise ValueError(f"beta source dtype {c_src.element_type} must match the output dtype {p.c_dtype}")

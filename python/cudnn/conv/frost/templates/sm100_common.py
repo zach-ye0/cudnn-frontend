@@ -66,6 +66,8 @@ def _mma_kind_for_dtype(ab_dtype: Type[Numeric]) -> "prims.Tcgen05MMAKind":
         return prims.Tcgen05MMAKind.TF32
     if ab_dtype in {cutlass.Float8E4M3FN, cutlass.Float8E5M2}:
         return prims.Tcgen05MMAKind.F8F6F4
+    if ab_dtype is cutlass.Int8:
+        return prims.Tcgen05MMAKind.INT8
     raise TypeError(f"Unsupported tcgen05 MMA dtype: {ab_dtype!r}")
 
 
