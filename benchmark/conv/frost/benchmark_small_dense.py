@@ -22,6 +22,7 @@ from pathlib import Path
 import platform
 import statistics
 import subprocess
+import sys
 import warnings
 
 
@@ -243,12 +244,21 @@ def measure_case(case, args, cudnn, torch):
             try:
                 graph.validate()
                 graph.build_operation_graph()
-                if label.startswith("config_"):
+                if label == "off" and getattr(args, "backend_engine", None) is not None:
+                    script_dir = str(Path(__file__).resolve().parent)
+                    if script_dir not in sys.path:
+                        sys.path.insert(0, script_dir)
+                    from benchmark_utils import select_cudnn_plan
+
+                    select_cudnn_plan(graph, args.backend_engine, heuristics=(cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK))
+                elif label.startswith("config_"):
                     variant = int(label.removeprefix("config_"))
                     from cudnn.conv.frost.small_dense_configs import ADMITTED_CONFIGS, SCHEMA
 
                     graph.create_execution_plan(engine, SCHEMA.to_knobs(ADMITTED_CONFIGS[variant]))
                     graph.select_plan(len(graph.plans) - 1)
+                    graph.check_support()
+                    graph.build_plans()
                 else:
                     graph.create_execution_plans([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
                     candidates = [i for i, plan in enumerate(graph.plans) if plan.engine_id == engine]
@@ -256,8 +266,8 @@ def measure_case(case, args, cudnn, torch):
                         if not candidates:
                             raise NotImplementedError("no small-dense candidate offered by the automatic selector")
                         graph.select_plan(candidates[0])
-                graph.check_support()
-                graph.build_plans()
+                    graph.check_support()
+                    graph.build_plans()
             except (NotImplementedError, cudnn.cudnnGraphNotSupportedError) as exc:
                 if label in ("off", "on"):
                     raise
@@ -349,6 +359,16 @@ def main():
     parser.add_argument("--grid", type=Path, default=Path(__file__).with_name("small_dense_holdout.json"))
     parser.add_argument("--mode", choices=("captured",), default="captured")
     parser.add_argument("--sweep-configs", action="store_true", help="measure all legal explicit variants; training grid only")
+    parser.add_argument(
+        "--backend-engine",
+        default=None,
+        metavar="SPEC",
+        help=(
+            "pin the native cuDNN 'off' baseline instead of heuristic selection; accepts an engine id "
+            "(e.g. '73' or 'eng73'), an exact plan name (e.g. 'eng73_k13=3_...'), or explicit knobs "
+            "(e.g. '73:TILE_M=4,TILE_N=3' or '73:' for empty knobs)"
+        ),
+    )
     args = parser.parse_args()
     if args.start < 0:
         parser.error("--start must be nonnegative")
@@ -366,6 +386,17 @@ def main():
     import torch
     import cudnn
 
+    if args.backend_engine is not None:
+        script_dir = str(Path(__file__).resolve().parent)
+        if script_dir not in sys.path:
+            sys.path.insert(0, script_dir)
+        from benchmark_utils import parse_backend_engine
+
+        try:
+            parse_backend_engine(args.backend_engine)
+        except ValueError as exc:
+            parser.error(str(exc))
+
     before = provenance(cudnn, torch)
     result = dict(
         complete=False,
@@ -379,6 +410,7 @@ def main():
             warmup=args.warmup,
             mode=args.mode,
             sweep_configs=args.sweep_configs,
+            backend_engine=args.backend_engine,
             start=args.start,
             limit=args.limit,
             case=args.case,

@@ -181,10 +181,10 @@ def _build_frost(config_name: str, case: GradCase, fe_dtype, args):
     return graph.get_plan_name_at_index(len(graph.plans) - 1), execute
 
 
-def _build_cudnn(case: GradCase, fe_dtype, args):
-    """The baseline: first supported native plan from heuristic mode A."""
+def _build_cudnn(case: GradCase, fe_dtype, args, *, use_backend_engine: bool = True):
+    """The baseline: native cuDNN plan from heuristic mode A, or pinned via ``--backend-engine``."""
     graph, (x, dy, dw) = _declaration(case, fe_dtype, args)
-    workspace, name = build_cudnn_plan(graph)
+    workspace, name = build_cudnn_plan(graph, backend_engine=args.backend_engine if use_backend_engine else None)
 
     def execute(data):
         image, loss, weight = data
@@ -202,7 +202,7 @@ def _check_correctness(args, case: GradCase, data, torch_dtype, fe_dtype) -> Non
     reduction = case.shape.c * case.shape.t * case.shape.r * case.shape.s
     loss.normal_(std=reduction**-0.5, generator=generator)
     reference = torch.full_like(weight, float("nan"))
-    _, cudnn_execute = _build_cudnn(case, fe_dtype, args)
+    _, cudnn_execute = _build_cudnn(case, fe_dtype, args, use_backend_engine=False)
     cudnn_execute((image, loss, reference))
     # Detect missing stores as well as incorrect values.
     weight.fill_(float("nan"))

@@ -181,18 +181,276 @@ def resolve_nbuf(spec: str, per_set_bytes: int) -> int:
     return max(1, min(nbuf, max(1, budget // per_set_bytes), _AUTO_NBUF_CAP))
 
 
-def build_cudnn_plan(graph):
-    """Build the first usable native cuDNN plan, excluding OSS delegates."""
-    graph.validate()
-    graph.build_operation_graph()
-    graph.create_execution_plans([cudnn.heur_mode.A])
+BACKEND_ENGINE_HELP = (
+    "pin the native cuDNN baseline instead of using heuristic mode A; accepts an engine id "
+    "(e.g. '73' or 'eng73' -> first heuristic plan for that engine, else default knobs), "
+    "a full or partial plan name (e.g. 'eng73_k37=0_k40=2_k41=2' -> matching heuristic plan, else direct knobs), "
+    "or explicit knobs (e.g. '73:TILE_M=4,TILE_N=3,TILEK=3' or '73:' for empty knobs)"
+)
 
-    candidates = [i for i, plan in enumerate(graph.plans) if is_backend_engine(plan.engine_id) and plan.cpp_index is not None]
-    if not candidates:
-        names = [graph.get_plan_name_at_index(i) for i in range(len(graph.plans))]
-        raise RuntimeError(f"no cudnn plan is available; graph plans: {names}")
+_ENGINE_ID_RE = re.compile(r"^(?:eng)?(\d+)$", re.IGNORECASE)
+_ENGINE_PLAN_NAME_RE = re.compile(r"^eng(\d+)_(.+)$")
+_BACKEND_KNOB_TOKEN_RE = re.compile(r"^k(\d+)=(-?\d+)$", re.IGNORECASE)
+_BACKEND_KNOB_KEY_RE = re.compile(r"^k(\d+)$", re.IGNORECASE)
+_FRONTEND_KNOB_TYPE_BASE = 1000
 
-    print("available plans:", [graph.get_plan_name_at_index(i) for i in candidates])
+# Stable cudnnBackendKnobType_t integer -> cudnn.knob_type name mapping (from cudnn_graph.h / knobs.h).
+_BACKEND_KNOB_ID_TO_NAME: dict[int, str] = {
+    0: "SPLIT_K",
+    1: "SWIZZLE",
+    2: "TILE_SIZE",
+    3: "USE_TEX",
+    4: "EDGE",
+    5: "KBLOCK",
+    6: "LDGA",
+    7: "LDGB",
+    8: "CHUNK_K",
+    9: "SPLIT_H",
+    10: "WINO_TILE",
+    11: "MULTIPLY",
+    12: "SPLIT_K_BUF",
+    13: "TILEK",
+    14: "STAGES",
+    15: "REDUCTION_MODE",
+    16: "CTA_SPLIT_K_MODE",
+    17: "SPLIT_K_SLC",
+    18: "IDX_MODE",
+    19: "SLICED",
+    20: "SPLIT_RS",
+    21: "SINGLEBUFFER",
+    22: "LDGC",
+    23: "SPECFILT",
+    24: "KERNEL_CFG",
+    25: "WORKSPACE",
+    26: "TILE_CGA",
+    27: "TILE_CGA_M",
+    28: "TILE_CGA_N",
+    29: "BLOCK_SIZE",
+    30: "OCCUPANCY",
+    31: "ARRAY_SIZE_PER_THREAD",
+    32: "NUM_C_PER_BLOCK",
+    33: "SPLIT_COLS",
+    34: "TILE_ROWS",
+    35: "TILE_COLS",
+    36: "LOAD_SIZE",
+    37: "CTA_COUNT",
+    38: "STREAM_K",
+    39: "SPLIT_P_SLC",
+    40: "TILE_M",
+    41: "TILE_N",
+    42: "WARP_SPEC_CFG",
+    43: "SWAP_AB",
+    44: "INPUT_TMA_ENABLE",
+    45: "OUTPUT_TMA_ENABLE",
+    46: "FULL_PRECISION_MATH",
+}
+
+
+def _parse_plan_name_knobs(plan_name: str) -> Optional[dict[int, int]]:
+    """Extract ``{backend_knob_id: value}`` from a cuDNN plan name like ``eng73_k37=0_k40=2``."""
+    match = _ENGINE_PLAN_NAME_RE.match(plan_name)
+    if not match:
+        return None
+    knobs: dict[int, int] = {}
+    for token in match.group(2).split("_"):
+        token_match = _BACKEND_KNOB_TOKEN_RE.match(token)
+        if not token_match:
+            return None
+        knobs[int(token_match.group(1))] = int(token_match.group(2))
+    return knobs
+
+
+def _backend_knob_ids_to_knob_dict(backend_knobs: dict[int, int]) -> dict:
+    """Convert ``{cudnnBackendKnobType_t int: value}`` into ``{cudnn.knob_type: value}``."""
+    resolved = {}
+    for knob_id, value in backend_knobs.items():
+        name = _BACKEND_KNOB_ID_TO_NAME.get(knob_id)
+        if name is None:
+            raise ValueError(f"unknown cuDNN backend knob id k{knob_id}")
+        knob = getattr(cudnn.knob_type, name, None)
+        if not isinstance(knob, cudnn.knob_type):
+            raise ValueError(f"cuDNN frontend build does not expose knob_type.{name} (k{knob_id})")
+        resolved[knob] = value
+    return resolved
+
+
+@dataclass(frozen=True)
+class BackendEngineSpec:
+    """Parsed ``--backend-engine`` selector for native cuDNN backend plans."""
+
+    engine_id: int
+    knobs: Optional[dict] = None  # None -> match heuristic plans (fallback direct); dict -> strict replay
+    plan_name: Optional[str] = None  # full or partial plan name (e.g. "eng73_k37=0_k40=2_k41=2")
+    plan_knobs: Optional[tuple[tuple[int, int], ...]] = None  # parsed (backend_knob_id, value) pairs from plan_name
+    raw: str = ""
+
+
+def _resolve_backend_knob_key(key) -> cudnn.knob_type:
+    if isinstance(key, cudnn.knob_type):
+        knob = key
+    elif isinstance(key, str):
+        text = key.strip()
+        m_kid = _BACKEND_KNOB_KEY_RE.match(text)
+        if m_kid:
+            knob_id = int(m_kid.group(1))
+            name = _BACKEND_KNOB_ID_TO_NAME.get(knob_id)
+            if name is None:
+                raise ValueError(f"unknown cuDNN backend knob id {key!r}")
+        else:
+            name = text.upper()
+        knob = getattr(cudnn.knob_type, name, None)
+        if not isinstance(knob, cudnn.knob_type):
+            raise ValueError(f"unknown cuDNN knob_type {key!r}")
+    else:
+        raise ValueError(f"backend knob key must be a cudnn.knob_type or knob name, got {key!r}")
+    if knob == cudnn.knob_type.NOT_SET or int(knob) >= _FRONTEND_KNOB_TYPE_BASE:
+        raise ValueError(f"knob {knob.name!r} is not a cuDNN backend knob")
+    return knob
+
+
+def _format_knobs_spec(engine_id: int, knobs: dict) -> str:
+    pairs = ",".join(f"{key.name}={value}" for key, value in knobs.items())
+    return f"{engine_id}:{pairs}"
+
+
+def parse_backend_engine(spec) -> Optional[BackendEngineSpec]:
+    """Parse a backend engine selector from CLI text, int, or ``(engine_id, knobs)`` tuple."""
+    if spec is None:
+        return None
+    if isinstance(spec, BackendEngineSpec):
+        return spec
+    if isinstance(spec, int) and not isinstance(spec, bool):
+        if not is_backend_engine(spec):
+            raise ValueError(f"backend engine id must be a native cuDNN engine id (< 10000), got {spec}")
+        return BackendEngineSpec(engine_id=spec, knobs=None, raw=str(spec))
+    if isinstance(spec, tuple) and len(spec) == 2:
+        raw_id, raw_knobs = spec
+        if not isinstance(raw_id, int) or isinstance(raw_id, bool) or not is_backend_engine(raw_id):
+            raise ValueError(f"backend engine id must be a native cuDNN engine id (< 10000), got {raw_id!r}")
+        if not isinstance(raw_knobs, dict):
+            raise ValueError(f"backend engine knobs must be a dict, got {type(raw_knobs).__name__}")
+        knobs = {}
+        for k, v in raw_knobs.items():
+            if not isinstance(v, int) or isinstance(v, bool):
+                raise ValueError(f"knob value for {k!r} must be an int, got {v!r}")
+            knobs[_resolve_backend_knob_key(k)] = v
+        return BackendEngineSpec(engine_id=raw_id, knobs=knobs, raw=_format_knobs_spec(raw_id, knobs))
+    if not isinstance(spec, str):
+        raise ValueError(f"unsupported backend_engine specification {spec!r}")
+
+    text = spec.strip()
+    if not text:
+        raise ValueError("--backend-engine cannot be empty")
+
+    if ":" in text:
+        head, tail = text.split(":", 1)
+        m_head = _ENGINE_ID_RE.match(head.strip())
+        if not m_head:
+            raise ValueError(f"invalid --backend-engine {spec!r}: expected '<engine_id>:[KEY=VAL,...]'")
+        engine_id = int(m_head.group(1))
+        if not is_backend_engine(engine_id):
+            raise ValueError(f"backend engine id must be a native cuDNN engine id (< 10000), got {engine_id}")
+        tail = tail.strip()
+        knobs = {}
+        if tail and tail != "{}":
+            for item in tail.split(","):
+                item = item.strip()
+                if not item:
+                    continue
+                if "=" not in item:
+                    raise ValueError(f"invalid knob entry {item!r} in --backend-engine {spec!r}; expected KEY=INT")
+                k_name, v_text = item.split("=", 1)
+                try:
+                    v_int = int(v_text.strip())
+                except ValueError as exc:
+                    raise ValueError(f"knob value for {k_name.strip()!r} must be an integer, got {v_text.strip()!r}") from exc
+                knobs[_resolve_backend_knob_key(k_name)] = v_int
+        return BackendEngineSpec(engine_id=engine_id, knobs=knobs, raw=_format_knobs_spec(engine_id, knobs))
+
+    m_id = _ENGINE_ID_RE.match(text)
+    if m_id:
+        engine_id = int(m_id.group(1))
+        if not is_backend_engine(engine_id):
+            raise ValueError(f"backend engine id must be a native cuDNN engine id (< 10000), got {engine_id}")
+        return BackendEngineSpec(engine_id=engine_id, knobs=None, raw=text)
+
+    m_plan = _ENGINE_PLAN_NAME_RE.match(text)
+    if m_plan:
+        engine_id = int(m_plan.group(1))
+        if not is_backend_engine(engine_id):
+            raise ValueError(f"backend engine id must be a native cuDNN engine id (< 10000), got {engine_id}")
+        parsed_knobs = _parse_plan_name_knobs(text)
+        plan_knobs = tuple(sorted(parsed_knobs.items())) if parsed_knobs is not None else None
+        return BackendEngineSpec(engine_id=engine_id, knobs=None, plan_name=text, plan_knobs=plan_knobs, raw=text)
+
+    raise ValueError(
+        f"invalid --backend-engine {spec!r}; expected an engine id (e.g. '73' or 'eng73'), "
+        f"a full or partial plan name (e.g. 'eng73_k37=0_k40=2_k41=2'), or explicit knobs (e.g. '73:TILE_M=4,TILE_N=3' or '73:')"
+    )
+
+
+def format_backend_engine(spec) -> Optional[str]:
+    """Serialize any accepted ``backend_engine`` config into its canonical CLI flag value."""
+    parsed = parse_backend_engine(spec)
+    return None if parsed is None else parsed.raw
+
+
+def select_cudnn_plan(graph, backend_engine=None, *, heuristics: Sequence = (cudnn.heur_mode.A,)) -> str:
+    """Select and build a native cuDNN backend plan on an already-validated graph.
+
+    When ``backend_engine`` is ``None``, selects the first usable native backend
+    plan from ``heuristics`` (excluding OSS/Python delegates). Otherwise pins the
+    requested backend engine id, full/partial plan name, or explicit ``(engine_id, knobs)``.
+    """
+    spec = parse_backend_engine(backend_engine)
+
+    if spec is not None and spec.knobs is not None:
+        try:
+            graph.create_execution_plan(spec.engine_id, spec.knobs)
+            index = len(graph.plans) - 1
+            name = graph.get_plan_name_at_index(index)
+            graph.select_plan(index)
+            graph.check_support()
+            graph.build_plans()
+            return name
+        except (NotImplementedError, ValueError, cudnn.cudnnGraphNotSupportedError) as exc:
+            raise RuntimeError(f"backend engine {spec.raw!r} could not be built: {exc}") from exc
+
+    heur_modes = list(heuristics)
+    if spec is not None and spec.plan_name is not None and cudnn.heur_mode.FALLBACK not in heur_modes:
+        heur_modes.append(cudnn.heur_mode.FALLBACK)
+
+    try:
+        graph.create_execution_plans(heur_modes)
+    except cudnn.cudnnGraphNotSupportedError:
+        if spec is None or (spec.plan_name is not None and spec.plan_knobs is None):
+            raise
+
+    all_backend = [i for i, plan in enumerate(graph.plans) if is_backend_engine(plan.engine_id) and plan.cpp_index is not None]
+    all_names = [graph.get_plan_name_at_index(i) for i in all_backend]
+
+    if spec is None:
+        candidates = all_backend
+        if not candidates:
+            names = [graph.get_plan_name_at_index(i) for i in range(len(graph.plans))]
+            raise RuntimeError(f"no cudnn plan is available; graph plans: {names}")
+    elif spec.plan_name is not None:
+        candidates = [i for i in all_backend if graph.get_plan_name_at_index(i) == spec.plan_name]
+        if not candidates and spec.plan_knobs is not None:
+            wanted = dict(spec.plan_knobs)
+            for i in all_backend:
+                if int(graph.plans[i].engine_id) != spec.engine_id:
+                    continue
+                cand_knobs = _parse_plan_name_knobs(graph.get_plan_name_at_index(i))
+                if cand_knobs is not None and all(cand_knobs.get(k_id) == val for k_id, val in wanted.items()):
+                    candidates.append(i)
+        if not candidates and spec.plan_knobs is None:
+            raise RuntimeError(f"backend plan {spec.plan_name!r} not found; available plans: {all_names}")
+    else:
+        candidates = [i for i in all_backend if int(graph.plans[i].engine_id) == spec.engine_id]
+
+    if candidates:
+        print("available plans:", [graph.get_plan_name_at_index(i) for i in candidates])
     failures = []
     for index in candidates:
         name = graph.get_plan_name_at_index(index)
@@ -200,11 +458,37 @@ def build_cudnn_plan(graph):
             graph.select_plan(index)
             graph.check_support()
             graph.build_plans()
-            workspace = torch.empty(max(graph.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
-            return workspace, name
+            return name
         except (NotImplementedError, cudnn.cudnnGraphNotSupportedError) as exc:
             failures.append(f"{name}: {exc}")
+
+    # Direct fallback when heuristics did not propose a buildable match:
+    # - plain engine id -> create_execution_plan(engine_id, {})
+    # - eng<id>_k<n>=<v>... -> create_execution_plan(engine_id, translated_knobs)
+    if spec is not None and (spec.plan_name is None or spec.plan_knobs is not None):
+        try:
+            direct_knobs = {} if spec.plan_knobs is None else _backend_knob_ids_to_knob_dict(dict(spec.plan_knobs))
+            graph.create_execution_plan(spec.engine_id, direct_knobs)
+            index = len(graph.plans) - 1
+            name = graph.get_plan_name_at_index(index)
+            graph.select_plan(index)
+            graph.check_support()
+            graph.build_plans()
+            return name
+        except (NotImplementedError, ValueError, cudnn.cudnnGraphNotSupportedError) as exc:
+            failures.append(f"{spec.raw} (direct): {exc}")
+        raise RuntimeError(f"backend engine {spec.raw!r} could not be built (heuristic plans: {all_names}): {'; '.join(failures)}")
+
     raise RuntimeError(f"no cudnn plan could be built: {'; '.join(failures)}")
+
+
+def build_cudnn_plan(graph, backend_engine=None):
+    """Build a native cuDNN plan (heuristic mode A by default, or pinned via ``backend_engine``)."""
+    graph.validate()
+    graph.build_operation_graph()
+    name = select_cudnn_plan(graph, backend_engine=backend_engine)
+    workspace = torch.empty(max(graph.get_workspace_size(), 1), dtype=torch.uint8, device="cuda")
+    return workspace, name
 
 
 def parse_nsys_stats(text: str) -> list[KernelStats]:
@@ -304,6 +588,8 @@ def profile(
     ]
     if getattr(args, "check_correctness", False):
         inner += ["--check-correctness"]
+    if getattr(args, "backend_engine", None) is not None:
+        inner += ["--backend-engine", format_backend_engine(args.backend_engine)]
     if tile_config is not None:
         inner += ["--_tile-config", tile_config]
     if extra_inner:
@@ -385,6 +671,12 @@ def make_parser(description: str, default_shape: str, configs_help: str) -> argp
         help="number of independent tensor sets to rotate; 'auto' makes the pool larger than L2 (default: auto)",
     )
     parser.add_argument(
+        "--backend-engine",
+        default=None,
+        metavar="SPEC",
+        help=BACKEND_ENGINE_HELP,
+    )
+    parser.add_argument(
         "-o",
         "--output",
         metavar="PREFIX",
@@ -410,6 +702,11 @@ def validate_args(args) -> None:
         raise SystemExit("internal worker mode requires --_implementation")
     if args._nsys_worker and args._implementation == "frost" and args._tile_config is None:
         raise SystemExit("internal Frost worker mode requires --_tile-config")
+    if getattr(args, "backend_engine", None) is not None:
+        try:
+            parse_backend_engine(args.backend_engine)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
 
 
 def run_sweep(
@@ -714,6 +1011,12 @@ def make_grad_parser(description: str, default_config: str) -> argparse.Argument
     )
     parser.add_argument("--require-clock", action="store_true", help="refuse to run unless the max SM clock equals --expect-clock-mhz")
     parser.add_argument(
+        "--backend-engine",
+        default=None,
+        metavar="SPEC",
+        help=BACKEND_ENGINE_HELP,
+    )
+    parser.add_argument(
         "-o",
         "--output",
         metavar="PREFIX",
@@ -777,6 +1080,8 @@ def print_grad_banner(title: str, clocks: dict, sampler: ClockSampler, args, cas
     print(f"  [warmup: {args.warmup}; measured iterations: {args.iters}]")
     print("  [speedup: cuDNN kernel time / FROST kernel time]")
     print(f"  [{len(cases)} shape(s), {len(configs)} tile configuration(s)]")
+    if getattr(args, "backend_engine", None) is not None:
+        print(f"  [backend-engine: {format_backend_engine(args.backend_engine)}]")
     if args.check_correctness:
         print("  [correctness: each FROST config checked against the cuDNN backend before the capture range; a mismatch fails that config]")
     if args.require_clock and clocks["locked"] is not True:

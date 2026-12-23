@@ -115,6 +115,8 @@ def _build_cudnn_graph(
     post_padding: tuple[int, int, int],
     stride: tuple[int, int, int],
     dilation: tuple[int, int, int],
+    *,
+    backend_engine=None,
 ):
     ncdhw = (shape.n, shape.c, shape.d, shape.h, shape.w)
     kctrs = (shape.k, shape.c, shape.t, shape.r, shape.s)
@@ -159,7 +161,7 @@ def _build_cudnn_graph(
         compute_data_type=cudnn.data_type.FLOAT,
     )
     output.set_output(True).set_data_type(cudnn.data_type.BFLOAT16).set_dim(output_shape).set_stride(channels_last_stride(output_shape))
-    workspace, name = build_cudnn_plan(graph)
+    workspace, name = build_cudnn_plan(graph, backend_engine=backend_engine)
     return graph, (image, weight, sfa, sfb, output), workspace, name
 
 
@@ -300,6 +302,7 @@ def _worker(args, shape: ConvShape, spatial: tuple[int, int, int], nbuf: int) ->
             args.post_padding,
             args.stride,
             args.dilation,
+            backend_engine=args.backend_engine,
         )
         execute = lambda data: _execute_cudnn(graph, tensors, workspace, data)
 
@@ -391,6 +394,8 @@ def main() -> int:
     )
     print("  [timing: nsys CUDA capture range; graph-build/JIT/warmup excluded]")
     print(f"  [rotate-buffers: {nbuf} tensor sets, {nbuf * per_set / 1024 / 1024:.0f} MB]")
+    if args.backend_engine is not None:
+        print(f"  [backend-engine: {args.backend_engine}]")
     if args.check_correctness:
         print("  [correctness: each FROST config checked against cuDNN BF16 backend before capture; rtol=atol=0.015625]")
     print(f"  [tile sweep: {len(config_names)} configuration(s)]")
